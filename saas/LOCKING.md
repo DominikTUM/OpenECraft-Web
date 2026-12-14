@@ -63,7 +63,7 @@ Was das heißt:
 
 - Ein Save des großen Projekts hält den Lock im Mittel 356 ms. Genau so lange warten alle
   anderen Projekte: Der Status des kleinen Projekts steigt von unter 1 ms auf 329 ms (p95). Die
-  Wartezeit fällt in der Middleware `known_callers` an, nicht im Handler.
+  Wartezeit fiel in der Middleware `known_callers` an (Stand vor Schritt 1).
 - Öffnen hält den Lock 224 ms, fast nur wegen `reserve_ids`, das den ganzen Speicherpfad
   (`save_tracked`) durchläuft, und wegen des Projekt-Klons für den Snapshot.
 - Etwa ein Drittel der Save-Zeit (JSON lesen und schreiben) liegt schon heute außerhalb des Locks.
