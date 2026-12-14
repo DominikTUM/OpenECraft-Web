@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: project-server
+  labels: {app.kubernetes.io/name: project-server, app.kubernetes.io/part-of: openecraft}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}   # one writer on the volume until phase 4 (Postgres + S3)
+  selector:
+    matchLabels: {app.kubernetes.io/name: project-server}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: project-server, app.kubernetes.io/part-of: openecraft}
+    spec:
+      securityContext: {fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: project-server
+          image: project-server
+          ports: [{name: http, containerPort: 8091}]
+          envFrom:
+            - secretRef: {name: project-server-secrets, optional: true}
+          env:
+            - {name: OPENECRAFT_PROJECT_BASE_PATH, value: /projects}
+            - {name: OPENECRAFT_PROJECT_WEB, value: "true"}
+          readinessProbe: {tcpSocket: {port: http}, periodSeconds: 10}
+          livenessProbe: {tcpSocket: {port: http}, initialDelaySeconds: 15, periodSeconds: 20}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 1Gi}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: project-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: project-server
+spec:
+  selector: {app.kubernetes.io/name: project-server}
+  ports: [{name: http, port: 8091, targetPort: http}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: project-data}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 10Gi}}

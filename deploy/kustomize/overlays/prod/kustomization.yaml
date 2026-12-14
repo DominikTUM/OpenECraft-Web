@@ -1,0 +1,11 @@
+# Production: secrets are NOT generated here. Create parts-server-secrets and
+# project-server-secrets in the namespace first (phase 7 moves them to SOPS).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [../../base]
+patches:
+  - target: {kind: Ingress, name: openecraft}
+    patch: |-
+      - {op: replace, path: /spec/rules/0/host, value: app.example.com}
+      - {op: add, path: /metadata/annotations, value: {cert-manager.io/cluster-issuer: letsencrypt}}
+      - {op: add, path: /spec/tls, value: [{hosts: [app.example.com], secretName: openecraft-tls}]}

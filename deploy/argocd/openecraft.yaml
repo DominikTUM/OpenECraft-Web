@@ -1,0 +1,12 @@
+# ArgoCD application for production (phase 1). Set repoURL/path as needed.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: {name: openecraft, namespace: argocd}
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/DominikTUM/OpenECraft-Web
+    targetRevision: saas/main
+    path: deploy/kustomize/overlays/prod
+  destination: {server: https://kubernetes.default.svc, namespace: openecraft}
+  syncPolicy: {automated: {prune: true, selfHeal: true}, syncOptions: [CreateNamespace=true]}

@@ -1,0 +1,10 @@
+# Local k3d cluster (deploy/k3d): http://openecraft.localhost:8080, dev tokens only.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [../../base]
+secretGenerator:
+  - name: parts-server-secrets
+    literals: [OPENECRAFT_TOKEN=dev-parts-token, OPENECRAFT_ADMIN_USER=admin, OPENECRAFT_ADMIN_PASSWORD=dev-admin-password]
+  - name: project-server-secrets
+    literals: [OPENECRAFT_PROJECT_TOKEN=dev-project-token, OPENECRAFT_PROJECT_ADMIN_USER=admin, OPENECRAFT_PROJECT_ADMIN_PASSWORD=dev-admin-password]
+generatorOptions: {disableNameSuffixHash: true}

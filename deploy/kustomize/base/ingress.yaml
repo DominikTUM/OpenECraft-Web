@@ -1,0 +1,14 @@
+# One host: the editor at /, the servers under /parts and /projects (their base paths).
+# Traefik (k3s default) sends the whole path on, as OPENECRAFT_*BASE_PATH expects.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: openecraft
+spec:
+  rules:
+    - host: openecraft.localhost
+      http:
+        paths:
+          - {path: /parts, pathType: Prefix, backend: {service: {name: parts-server, port: {name: http}}}}
+          - {path: /projects, pathType: Prefix, backend: {service: {name: project-server, port: {name: http}}}}
+          - {path: /, pathType: Prefix, backend: {service: {name: editor-web, port: {name: http}}}}

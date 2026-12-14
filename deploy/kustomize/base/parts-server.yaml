@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: parts-server
+  labels: {app.kubernetes.io/name: parts-server, app.kubernetes.io/part-of: openecraft}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}   # one writer on the volume until phase 4 (Postgres + S3)
+  selector:
+    matchLabels: {app.kubernetes.io/name: parts-server}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: parts-server, app.kubernetes.io/part-of: openecraft}
+    spec:
+      securityContext: {fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: parts-server
+          image: parts-server
+          ports: [{name: http, containerPort: 8090}]
+          envFrom:
+            - secretRef: {name: parts-server-secrets, optional: true}
+          env:
+            - {name: OPENECRAFT_BASE_PATH, value: /parts}
+          readinessProbe: {tcpSocket: {port: http}, periodSeconds: 10}
+          livenessProbe: {tcpSocket: {port: http}, initialDelaySeconds: 15, periodSeconds: 20}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 1Gi}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: parts-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: parts-server
+spec:
+  selector: {app.kubernetes.io/name: parts-server}
+  ports: [{name: http, port: 8090, targetPort: http}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: parts-data}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 5Gi}}

@@ -1,0 +1,8 @@
+# k3d cluster for local development: k3d cluster create --config deploy/k3d/cluster.yaml
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata: {name: openecraft}
+servers: 1
+agents: 0
+ports:
+  - {port: "8080:80", nodeFilters: [loadbalancer]}
