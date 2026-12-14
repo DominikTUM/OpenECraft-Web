@@ -200,7 +200,7 @@ OIDC-Token, Rollen aus Zitadel steuern Rechte im Project- und Parts-Service.
 
 Heute lädt der Project-Server beim Start **alle** Projekte in den Speicher, schützt alles mit
 einem globalen Mutex und hält Sessions und Locks nur im Prozess (Details: `saas/ANALYSE.md`).
-Gleiche Replicas hinter einem Loadbalancer gehen damit nicht. Der Parts-Service wird
+Gleiche Replicas hinter einem Loadbalancer gehen damit nicht. Vorher wird der globale Mutex aufgelöst (Lock pro Projekt, `saas/LOCKING.md`). Der Parts-Service wird
 zustandslos, der Project-Service bleibt zustandsbehaftet und wird nach Mandanten aufgeteilt.
 
 1. Im Project-Server einen `ProjectStore`-Trait aus `project-server/src/store.rs`
