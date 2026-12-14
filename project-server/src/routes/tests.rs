@@ -1,3 +1,4 @@
+use crate::store::Store;
 use super::*;
 use axum::body::Body;
 use axum::http::Request;
@@ -52,7 +53,7 @@ fn app(token: Option<&str>) -> Router {
 }
 
 fn app_with(token: Option<&str>, web: bool) -> Router {
-    let server = Server { store: Store::in_memory(), sessions: Sessions::default(), users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
+    let server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
     router(AppState { server: Arc::new(Mutex::new(server)), token: token.map(String::from), web, legal: Arc::new(legal()), external: None, trusted_proxies: Default::default() })
 }
 
@@ -397,7 +398,7 @@ async fn create_with(app: &Router, token: &str) {
 
 #[tokio::test]
 async fn directory_sign_in() {
-    let mut server = Server { store: Store::in_memory(), sessions: Sessions::default(), users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
+    let mut server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
     let corp = openecraft_auth::Directory {
         id: "corp".into(),
         url: "ldap://127.0.0.1:1".into(),
@@ -756,7 +757,7 @@ async fn current_account_does_not_renew_tokens_and_rejects_expired_sessions() {
     let accounts = vec![valid, expired];
     let mut users = Users::default();
     users.accounts = accounts.clone();
-    let server = Server { store: Store::in_memory(), sessions: Sessions::default(), users, access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
+    let server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), users, access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
     let state = AppState { server: Arc::new(Mutex::new(server)), token: Some(TOKEN.into()), web: false, legal: Arc::default(), external: None, trusted_proxies: Default::default() };
     let app = router(state.clone());
     for _ in 0..2 {

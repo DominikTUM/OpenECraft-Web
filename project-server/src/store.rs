@@ -46,6 +46,60 @@ pub struct Entry {
     pub copied_from: Option<CopySource>,
 }
 
+/// What the server needs of the place its projects are kept. [`Store`] keeps them in a data
+/// directory; another implementation (a database with object storage) can take its place
+/// without a change of the routes. Reads give the project of the current revision from
+/// memory: an implementation outside the process keeps what it loaded.
+pub trait ProjectStore: Send {
+    /// Names of the projects, in order.
+    fn names(&self) -> Box<dyn Iterator<Item = &str> + '_>;
+    fn len(&self) -> usize {
+        self.names().count()
+    }
+    fn get(&self, name: &str) -> Option<&Entry>;
+    /// The project as of `revision`: the current one or one of the kept revisions.
+    fn at(&self, name: &str, revision: u64) -> Option<&Project>;
+    /// The project whose name differs from `name` at most in case.
+    fn taken(&self, name: &str) -> Option<&str>;
+    /// Adds a new project of `user` (the caller checks that the name is free).
+    fn create(&mut self, name: &str, project: Project, user: &str, now: u64, from: Option<CopySource>) -> io::Result<()>;
+    /// Replaces the project; a new revision if it changed. Returns the revision.
+    fn save(&mut self, name: &str, project: Project, user: &str, now: u64) -> io::Result<u64>;
+    fn delete(&mut self, name: &str) -> io::Result<()>;
+    /// Reserves [`ID_BLOCK`] object ids for a session; returns the first one.
+    fn reserve_ids(&mut self, name: &str) -> io::Result<u64>;
+}
+
+impl ProjectStore for Store {
+    fn names(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        Box::new(self.projects.keys().map(String::as_str))
+    }
+    fn len(&self) -> usize {
+        self.projects.len()
+    }
+    fn get(&self, name: &str) -> Option<&Entry> {
+        Store::get(self, name)
+    }
+    fn at(&self, name: &str, revision: u64) -> Option<&Project> {
+        Store::at(self, name, revision)
+    }
+    fn taken(&self, name: &str) -> Option<&str> {
+        Store::taken(self, name)
+    }
+    fn create(&mut self, name: &str, project: Project, user: &str, now: u64, from: Option<CopySource>) -> io::Result<()> {
+        Store::create(self, name, project, user, now, from)
+    }
+    fn save(&mut self, name: &str, project: Project, user: &str, now: u64) -> io::Result<u64> {
+        Store::save(self, name, project, user, now)
+    }
+    fn delete(&mut self, name: &str) -> io::Result<()> {
+        Store::delete(self, name)
+    }
+    fn reserve_ids(&mut self, name: &str) -> io::Result<u64> {
+        Store::reserve_ids(self, name)
+    }
+}
+
 pub struct Store {
     dir: Option<PathBuf>,
     pub projects: BTreeMap<String, Entry>,

@@ -31,6 +31,7 @@ mod users;
 mod views;
 mod web;
 
+use crate::store::ProjectStore as _;
 use clap::Parser;
 use openecraft_auth::external::ExternalAuth;
 use std::sync::{Arc, Mutex};
@@ -52,7 +53,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    log::info!("{} projects loaded from {}", store.projects.len(), args.data.display());
+    log::info!("{} projects loaded from {}", store.len(), args.data.display());
     let mut users = match users::Users::open(&args.data) {
         Ok(u) => u,
         Err(e) => {
@@ -109,7 +110,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let server = routes::Server { store, sessions: sessions::Sessions::with_history(history), users, access, throttle: Default::default(), views: Default::default() };
+    let server = routes::Server { store: Box::new(store), sessions: sessions::Sessions::with_history(history), users, access, throttle: Default::default(), views: Default::default() };
     let state = routes::AppState { server: Arc::new(Mutex::new(server)), token, web: args.web, legal: Arc::new(args.legal), external, trusted_proxies: openecraft_auth::TrustedProxies(args.trusted_proxies) };
     if let Some(provider) = state.external.clone() {
         tokio::spawn(async move { provider.warm_up().await });

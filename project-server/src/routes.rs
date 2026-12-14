@@ -1,7 +1,7 @@
 //! HTTP routes of the project server (see `openecraft_core::collab` for the API).
 
 use crate::sessions::{LockError, Sessions};
-use crate::store::Store;
+use crate::store::ProjectStore;
 use crate::users::{Account, Users};
 use crate::views::{Viewed, Views};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -30,7 +30,7 @@ use std::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
 
 pub struct Server {
-    pub store: Store,
+    pub store: Box<dyn ProjectStore>,
     pub sessions: Sessions,
     pub users: Users,
     pub access: AccessFile<ProjectRight>,
@@ -427,7 +427,7 @@ async fn index(State(state): State<AppState>) -> String {
     format!(
         "OpenECraft project server {}\n\n{} projects, {}\n\nAPI: {API_PREFIX}/info, {API_PREFIX}/projects, {API_PREFIX}/projects/{{name}}\nWeb page: start the server with --web\n",
         env!("CARGO_PKG_VERSION"),
-        server.store.projects.len(),
+        server.store.len(),
         if server.open_access(&state.token) { "open access" } else { "access with token or user account" }
     )
 }
@@ -437,7 +437,7 @@ async fn index(State(state): State<AppState>) -> String {
 async fn info(State(state): State<AppState>, headers: HeaderMap) -> Json<ServerInfo> {
     let mut info = ServerInfo { name: "OpenECraft project server".into(), version: env!("CARGO_PKG_VERSION").into(), web: state.web, ..Default::default() };
     if let Ok((server, caller)) = server(&state, &headers) {
-        info.projects = server.store.projects.keys().filter(|name| caller.may(name, ProjectRight::View)).count();
+        info.projects = server.store.names().filter(|name| caller.may(name, ProjectRight::View)).count();
         info.user = match (&caller.user, caller.kind) {
             (Some(name), _) => server.users.accounts.iter().find(|a| &a.user.name == name).map(|a| a.user.clone()),
             (None, CallerKind::Token) => Some(ProjectUser { name: TOKEN_USER.into(), role: Some(ProjectRole::Admin), ..Default::default() }),
@@ -455,11 +455,11 @@ async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<
     let (server, caller) = server(&state, &headers)?;
     let list = server
         .store
-        .projects
-        .iter()
-        .filter(|(name, _)| caller.may(name, ProjectRight::View))
+        .names()
+        .filter(|name| caller.may(name, ProjectRight::View))
+        .filter_map(|name| server.store.get(name).map(|e| (name, e)))
         .map(|(name, e)| ProjectSummary {
-            name: name.clone(),
+            name: name.to_string(),
             title: e.project.info.name.clone(),
             pages: e.project.pages.len(),
             revision: e.revision,

@@ -255,3 +255,23 @@ fn a_project_of_a_newer_format_is_not_accepted_and_not_opened() {
     assert!(reopened.get("Newer").is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_server_uses_a_store_only_through_the_trait() {
+    let mut store: Box<dyn ProjectStore> = Box::new(Store::in_memory());
+    assert_eq!(store.len(), 0);
+    store.create("Plant", Project::default(), "anna", 100, None).unwrap();
+    store.create("Annex", Project::default(), "ben", 101, None).unwrap();
+    assert_eq!(store.names().collect::<Vec<_>>(), ["Annex", "Plant"], "in order");
+    assert_eq!(store.taken("PLANT"), Some("Plant"));
+    let mut changed = Project::default();
+    changed.info.name = "Changed".into();
+    assert_eq!(store.save("Plant", changed, "ben", 200).unwrap(), 2);
+    assert_eq!(store.get("Plant").unwrap().revision, 2);
+    assert_eq!(store.at("Plant", 1).map(|p| p.info.name.as_str()), Some("New project"), "the earlier revision is kept");
+    let first = store.reserve_ids("Plant").unwrap();
+    assert_eq!(store.reserve_ids("Plant").unwrap(), first + ID_BLOCK);
+    store.delete("Annex").unwrap();
+    assert_eq!(store.len(), 1);
+    assert!(store.delete("Annex").is_err());
+}
