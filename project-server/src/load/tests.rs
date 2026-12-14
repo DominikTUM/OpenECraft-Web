@@ -1,6 +1,6 @@
 use super::*;
 use crate::history::History;
-use crate::routes::{router, AppState, Server};
+use crate::routes::{router, AppState, Auth, Server};
 use crate::sessions::Sessions;
 use crate::store::Store;
 use crate::users::Users;
@@ -23,15 +23,9 @@ fn percentiles_by_nearest_rank() {
 }
 
 fn app(dir: &std::path::Path) -> Router {
-    let server = Server {
-        store: Box::new(Store::open(dir).unwrap()),
-        sessions: Sessions::with_history(History::open(dir).unwrap()),
-        users: Users::default(),
-        access: AccessFile::in_memory(Default::default()),
-        throttle: Throttle::default(),
-        views: Views::default(),
-    };
-    router(AppState { server: Arc::new(Mutex::new(server)), token: None, web: false, legal: Arc::new(Default::default()), external: None, trusted_proxies: Default::default() })
+    let server = Server { store: Box::new(Store::open(dir).unwrap()), sessions: Sessions::with_history(History::open(dir).unwrap()), views: Views::default() };
+    let auth = Auth { users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default() };
+    router(AppState { server: Arc::new(Mutex::new(server)), auth: Arc::new(Mutex::new(auth)), token: None, web: false, legal: Arc::new(Default::default()), external: None, trusted_proxies: Default::default() })
 }
 
 /// The project of `snapshot` with the description of a page changed.

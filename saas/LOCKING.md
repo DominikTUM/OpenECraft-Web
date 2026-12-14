@@ -68,6 +68,21 @@ Was das heißt:
   (`save_tracked`) durchläuft, und wegen des Projekt-Klons für den Snapshot.
 - Etwa ein Drittel der Save-Zeit (JSON lesen und schreiben) liegt schon heute außerhalb des Locks.
 
+### Ergebnis von Schritt 1 (Anmeldung getrennt)
+
+`Auth { users, access, throttle }` hat ein eigenes Lock, `Server { store, sessions, views }` das
+andere. Lock-Reihenfolge: `Server` vor `Auth` ist erlaubt, `Server` unter gehaltenem `Auth` nie.
+Ein Regressionstest hält das Projekt-Lock in einem eigenen Thread und prüft, dass Benutzer-,
+Zugriffs- und Verzeichnisverwaltung antworten, die Projektliste aber wartet.
+
+Wiederholter Lasttest: Status des kleinen Projekts während der Saves p95 **316 ms** (vorher
+329 ms), Save 706 ms (Messrauschen von etwa 15 % zwischen den Läufen). Das Ziel ist **nicht
+erreicht, und das war so zu erwarten**: Die Wartezeit sitzt jetzt im Handler `status`, der für
+Sessions und Projekte weiter das eine `Server`-Lock braucht. Was Schritt 1 bringt: Anmeldung,
+Benutzer- und Rechteverwaltung und der Login (Argon2 und Verzeichnisse) warten nicht mehr auf
+Saves, und die Middleware nimmt das Projekt-Lock nicht mehr. Die Wartezeit der anderen Projekte
+beseitigt erst Schritt 5 (Lock pro Projekt); Schritt 2 senkt davor die Haltezeit von `open`.
+
 **Ziele für Schritt 7:** Status des kleinen Projekts während Saves des großen p95 unter 5 ms;
 Öffnen hält den Projekt-Lock unter 20 ms; die Save-Latenz des großen Projekts wird nicht
 schlechter.
@@ -141,16 +156,16 @@ Jeder Schritt ist einzeln mergebar, mit grünen Tests und sauberem Clippy.
 
 | # | Schritt | Inhalt | Aufwand |
 | --- | --- | --- | --- |
-| 0 | Messen | Wartezeit und Haltezeit des Locks pro Route loggen (`debug`, Warnung ab 100 ms). Benchmark: Save eines 1.000-Seiten-Projekts (Generator der Speed-Bench) parallel zu `status`-Abfragen eines zweiten Projekts. Ergebnis als Baseline in diese Datei. | 1–2 Tage |
-| 1 | `Arc<Project>` | `Entry.project` und `past` als `Arc<Project>`. Für Schreiben `Arc::make_mut` bzw. neue Arcs. Snapshot und View klonen nur den Arc. | 1–2 Tage |
-| 2 | Anmeldung lösen | `Auth { users, access, throttle }` in ein eigenes `RwLock`. `server()` wird zu `authenticate() -> Caller` plus einem getrennten Zugriff auf die Projekte. `users.save()` und die Provisionierung über externe Anmeldung erst nach dem Freigeben schreiben (Kopie unter Lock, schreiben in `spawn_blocking`). | 2–3 Tage |
-| 3 | Sessions und Historie | `History` in ein eigenes `Mutex`. `expire` als Hintergrund-Task plus Prüfung in `touch`, nicht mehr bei jeder Anfrage. | 1–2 Tage |
-| 4 | Slots pro Projekt | `Projects`-Registry mit `Slot` pro Projekt. Sessions und Locks des Projekts sowie der View-Cache ziehen in den Slot, dazu ein globaler Session-Index. Alle Projekt-Routen sperren nur ihren Slot. `create` reserviert den Namen in der Registry, bevor geschrieben wird (Invariante 5). | 5–7 Tage |
-| 5 | Schwere Arbeit aus dem Thread | Im Slot-Lock: `changes`, `save_plan`, `merge`, Vergleich und Schreiben in `spawn_blocking`. `reserve_ids` schreibt nur noch die State-Datei, nicht `save_tracked`. | 2–3 Tage |
-| 6 | `ProjectBackend` | Den Trait auf reine Persistenz umbauen, `FsBackend` aus dem heutigen `Store`. Laden beim Start bleibt (Lazy Loading siehe 6.). | 2–3 Tage |
-| 7 | Nebenläufigkeitstests | Siehe 5. Danach Benchmark aus Schritt 0 wiederholen und vergleichen. | 2 Tage |
+| 0 | Messen (erledigt) | Lock-Zeiten pro Stelle (`locking.rs`) und Lasttest `lock_baseline`, Werte oben. | 1–2 Tage |
+| 1 | Anmeldung lösen | `Auth { users, access, throttle }` mit eigenem Lock, `Server { store, sessions, views }` mit dem anderen. `authenticate()` liest nur `Auth` und gibt den Lock frei, bevor `Server` gesperrt wird. Die Middleware `known_callers` braucht den Projekt-Lock nicht mehr. | 2–3 Tage |
+| 2 | `reserve_ids` leicht | `reserve_ids` schreibt nur die State-Datei (nicht `save_tracked` mit allen Projektdateien). Öffnen klont das Projekt nicht mehr für den Snapshot. | 1 Tag |
+| 3 | `Arc<Project>` | `Entry.project` und `past` als `Arc<Project>`; Snapshots, Ansichten und Basis-Revisionen sind Referenzzähler statt Klone. | 1–2 Tage |
+| 4 | Sessions und Historie | `History` in ein eigenes `Mutex`. `expire` als Hintergrund-Task plus Prüfung in `touch`. | 1–2 Tage |
+| 5 | Lock pro Projekt | `Projects`-Registry mit `Slot` je Projekt (Sessions, Locks, View-Cache im Slot, globaler Session-Index). `create` reserviert den Namen vor dem Schreiben. Merge und Schreiben in `spawn_blocking`. | 5–7 Tage |
+| 6 | `ProjectBackend` mit Postgres | Der Trait wird reine Persistenz: `FsBackend` (Upstream, Self-Hosting) und `PgBackend` (Seiten als Zeilen, Save in einer Transaktion, `reserve_ids` als `UPDATE … RETURNING`, Sessions und Seiten-Locks in Tabellen). Der Slot bleibt als Cache davor; die Serialisierung je Projekt übernimmt `SELECT … FOR UPDATE` bzw. die Revisionsprüfung. Danach Laden bei Bedarf und mehrere Replicas eines Mandanten. Details in Phase 4 des Plans. | 4–6 Wochen |
+| 7 | Nebenläufigkeitstests und Vergleich | Siehe 5. Benchmark aus Schritt 0 wiederholen (nach Schritt 1, 5 und 6). | 2 Tage |
 
-Summe: etwa 3–4 Wochen. Die Schritte 1–3 bringen schon spürbar etwas, auch wenn Schritt 4 länger dauert.
+Summe der Schritte 1–5: etwa 2 Wochen, jeder bringt einen messbaren Gewinn. Ein Datenbank-Backend löst das Rechnen im Prozess (`changes`, `save_plan`, `merge`) nicht und ersetzt die Trennung der Anmeldung nicht, deshalb kommt es nach den Schritten 1–5.
 
 ## 5. Tests
 

@@ -53,8 +53,9 @@ fn app(token: Option<&str>) -> Router {
 }
 
 fn app_with(token: Option<&str>, web: bool) -> Router {
-    let server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
-    router(AppState { server: Arc::new(Mutex::new(server)), token: token.map(String::from), web, legal: Arc::new(legal()), external: None, trusted_proxies: Default::default() })
+    let server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), views: Views::default() };
+    let auth = Auth { users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default() };
+    router(AppState { server: Arc::new(Mutex::new(server)), auth: Arc::new(Mutex::new(auth)), token: token.map(String::from), web, legal: Arc::new(legal()), external: None, trusted_proxies: Default::default() })
 }
 
 async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: String) -> (StatusCode, String) {
@@ -398,7 +399,8 @@ async fn create_with(app: &Router, token: &str) {
 
 #[tokio::test]
 async fn directory_sign_in() {
-    let mut server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
+    let server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), views: Views::default() };
+    let mut auth = Auth { users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default() };
     let corp = openecraft_auth::Directory {
         id: "corp".into(),
         url: "ldap://127.0.0.1:1".into(),
@@ -407,9 +409,9 @@ async fn directory_sign_in() {
         timeout_secs: 1,
         ..Default::default()
     };
-    server.access.config.directories.push(corp);
-    server.users.set_admin("root", "root-password").unwrap();
-    let app = router(AppState { server: Arc::new(Mutex::new(server)), token: None, web: false, legal: Arc::default(), external: None, trusted_proxies: Default::default() });
+    auth.access.config.directories.push(corp);
+    auth.users.set_admin("root", "root-password").unwrap();
+    let app = router(AppState { server: Arc::new(Mutex::new(server)), auth: Arc::new(Mutex::new(auth)), token: None, web: false, legal: Arc::default(), external: None, trusted_proxies: Default::default() });
     // A directory alone makes the server private.
     let (s, _) = call(&app, "GET", "/api/v1/projects", None, String::new()).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
@@ -757,8 +759,9 @@ async fn current_account_does_not_renew_tokens_and_rejects_expired_sessions() {
     let accounts = vec![valid, expired];
     let mut users = Users::default();
     users.accounts = accounts.clone();
-    let server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), users, access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
-    let state = AppState { server: Arc::new(Mutex::new(server)), token: Some(TOKEN.into()), web: false, legal: Arc::default(), external: None, trusted_proxies: Default::default() };
+    let server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), views: Views::default() };
+    let auth = Auth { users, access: AccessFile::in_memory(Default::default()), throttle: Throttle::default() };
+    let state = AppState { server: Arc::new(Mutex::new(server)), auth: Arc::new(Mutex::new(auth)), token: Some(TOKEN.into()), web: false, legal: Arc::default(), external: None, trusted_proxies: Default::default() };
     let app = router(state.clone());
     for _ in 0..2 {
         let request = Request::builder().uri("/api/v1/session").header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty()).unwrap();
@@ -770,7 +773,7 @@ async fn current_account_does_not_renew_tokens_and_rejects_expired_sessions() {
         assert_eq!(current.user, accounts[0].user);
     }
     assert_eq!(with(&app, "GET", "/api/v1/session", &expired_token, &()).await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(lock_server(&state).users.accounts, accounts);
+    assert_eq!(lock_auth(&state).users.accounts, accounts);
 }
 
 async fn get(app: &Router, uri: &str, token: Option<&str>) -> (StatusCode, HeaderMap, String) {
@@ -1317,4 +1320,43 @@ async fn a_save_that_raises_the_file_format_waits_until_no_other_session_is_open
     let saved: Snapshot = ok(&app, "PUT", path, &req).await;
     assert_eq!(saved.project.format, openecraft_core::model::STANDARDS_FORMAT);
     assert!(!saved.project.standards.libraries.is_empty());
+}
+
+/// The sign-in and the administration of users and access take the lock of the accounts, not
+/// the one of the projects: while a project is being saved they answer (`saas/LOCKING.md`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_in_and_administration_do_not_wait_for_the_projects() {
+    let server = Server { store: Box::new(Store::in_memory()), sessions: Sessions::default(), views: Views::default() };
+    let auth = Auth { users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default() };
+    let state = AppState { server: Arc::new(Mutex::new(server)), auth: Arc::new(Mutex::new(auth)), token: Some(TOKEN.into()), web: false, legal: Arc::default(), external: None, trusted_proxies: Default::default() };
+    let app = router(state.clone());
+    // The request runs on a worker of its own: one that waits for the lock blocks its thread.
+    let ask = |uri: &'static str| {
+        let app = app.clone();
+        tokio::spawn(async move { with(&app, "GET", uri, TOKEN, &()).await })
+    };
+    let answered = |request: tokio::task::JoinHandle<(StatusCode, String)>| async move { tokio::time::timeout(std::time::Duration::from_millis(1000), request).await.ok().map(|r| r.unwrap()) };
+    // A request that holds the lock of the projects until it is told to let go (a long save).
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (taken, is_taken) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let server = state.server.clone();
+        std::thread::spawn(move || {
+            let _held = server.lock().unwrap();
+            taken.send(()).unwrap();
+            wait.recv().ok();
+        })
+    };
+    is_taken.recv().unwrap();
+    for uri in ["/api/v1/users", "/api/v1/access", "/api/v1/directories"] {
+        let (status, text) = answered(ask(uri)).await.unwrap_or_else(|| panic!("{uri} waited for the projects"));
+        assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+    }
+    // Whatever needs the projects does wait, so the test would notice a lock that is not held.
+    let waiting = ask("/api/v1/projects");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "the list of projects waits for the lock of the projects");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(answered(waiting).await.expect("answered once the lock is free").0, StatusCode::OK);
 }

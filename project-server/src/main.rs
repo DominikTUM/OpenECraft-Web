@@ -113,8 +113,9 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let server = routes::Server { store: Box::new(store), sessions: sessions::Sessions::with_history(history), users, access, throttle: Default::default(), views: Default::default() };
-    let state = routes::AppState { server: Arc::new(Mutex::new(server)), token, web: args.web, legal: Arc::new(args.legal), external, trusted_proxies: openecraft_auth::TrustedProxies(args.trusted_proxies) };
+    let server = routes::Server { store: Box::new(store), sessions: sessions::Sessions::with_history(history), views: Default::default() };
+    let auth = routes::Auth { users, access, throttle: Default::default() };
+    let state = routes::AppState { server: Arc::new(Mutex::new(server)), auth: Arc::new(Mutex::new(auth)), token, web: args.web, legal: Arc::new(args.legal), external, trusted_proxies: openecraft_auth::TrustedProxies(args.trusted_proxies) };
     if let Some(provider) = state.external.clone() {
         tokio::spawn(async move { provider.warm_up().await });
     }

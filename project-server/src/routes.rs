@@ -30,18 +30,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
 
+/// The projects, their sessions and locks, and the views of them. Taken after [`Auth`] when
+/// both are needed, never while [`Auth`] is held (`saas/LOCKING.md`).
 pub struct Server {
     pub store: Box<dyn ProjectStore>,
     pub sessions: Sessions,
-    pub users: Users,
-    pub access: AccessFile<ProjectRight>,
-    /// Failed sign-ins per user name.
-    pub throttle: Throttle,
     /// The projects viewed on the web page.
     pub views: Views,
 }
 
-impl Server {
+/// Who may do what: the accounts with their sign-ins, the access settings and the failed
+/// sign-ins. A lock of its own, so that the sign-in of a request never waits for the
+/// work on a project. Nothing that waits (a file of a project, a request) is done under it.
+pub struct Auth {
+    pub users: Users,
+    pub access: AccessFile<ProjectRight>,
+    /// Failed sign-ins per user name.
+    pub throttle: Throttle,
+}
+
+impl Auth {
     /// Without token, accounts and directories everyone may do everything.
     fn open_access(&self, token: &Option<String>) -> bool {
         token.is_none() && self.users.accounts.is_empty() && self.access.config.directories.is_empty()
@@ -64,6 +72,13 @@ impl Server {
     fn access_of(&self, user: &ProjectUser) -> Access<ProjectRight> {
         let policy = &self.access.config.policy;
         policy.access(&user.identity(), &user.grants()).with(policy.anonymous_access())
+    }
+
+    /// The grants on a project and the roles `caller` may give.
+    fn project_access(&self, name: &str, caller: &Caller) -> ProjectAccess {
+        let policy = &self.access.config.policy;
+        let roles = policy.role_names().into_iter().filter(|r| policy.rights_of(r).is_some_and(|rights| rights.iter().all(|x| caller.may(name, *x)))).collect();
+        ProjectAccess { grants: policy.grants_on(name), roles }
     }
 }
 
@@ -156,6 +171,7 @@ impl Caller {
 #[derive(Clone)]
 pub struct AppState {
     pub server: Arc<Mutex<Server>>,
+    pub auth: Arc<Mutex<Auth>>,
     /// Bearer token required for every request. `None` = open server.
     pub token: Option<String>,
     /// The web page is served (`--web`).
@@ -309,7 +325,7 @@ async fn known_callers(State(state): State<AppState>, req: Request, next: Next) 
     let open = [Method::GET, Method::HEAD, Method::OPTIONS].contains(req.method())
         || ["/login", "/logout"].iter().any(|p| req.uri().path() == format!("{API_PREFIX}{p}"));
     if !open {
-        if let Err(e) = server(&state, req.headers()) {
+        if let Err(e) = authenticate(&state, req.headers()) {
             return e.into_response();
         }
     }
@@ -334,26 +350,39 @@ fn lock_server(state: &AppState) -> Timed<'_, Server> {
     crate::locking::lock(&state.server)
 }
 
-/// Checks the token (the server token or the session of a user) and returns the
-/// server with expired sessions removed and who is calling.
 #[track_caller]
-fn server<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<(Timed<'a, Server>, Caller)> {
-    let mut server = lock_server(state);
-    server.sessions.expire(Instant::now());
+fn lock_auth(state: &AppState) -> Timed<'_, Auth> {
+    crate::locking::lock(&state.auth)
+}
+
+/// Checks the token (the server token or the session of a user) and returns who is
+/// calling. Takes only the lock of [`Auth`], and not for longer than the check.
+#[track_caller]
+fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller> {
+    let mut auth = lock_auth(state);
     let token = presented(headers);
     let caller = if token.is_some_and(|p| state.token.as_ref().is_some_and(|t| token_matches(p, t))) {
         Caller { user: None, access: Access::full(), kind: CallerKind::Token }
-    } else if state.external.is_none() && server.open_access(&state.token) {
+    } else if state.external.is_none() && auth.open_access(&state.token) {
         Caller { user: None, access: Access::full(), kind: CallerKind::Open }
-    } else if let Some(a) = token.and_then(|t| server.users.by_token(t)) {
-        Caller { user: Some(a.user.name.clone()), access: server.access_of(&a.user), kind: CallerKind::User }
-    } else if let Some(user) = openecraft_auth::external::access_user(headers).and_then(|u| crate::cloudflare::user(&mut server, &u)) {
-        Caller { user: Some(user.name.clone()), access: server.access_of(&user), kind: CallerKind::User }
-    } else if token.is_none() && !server.access.config.policy.anonymous_access().is_empty() {
-        Caller { user: None, access: server.access.config.policy.anonymous_access(), kind: CallerKind::Anonymous }
+    } else if let Some(a) = token.and_then(|t| auth.users.by_token(t)) {
+        Caller { user: Some(a.user.name.clone()), access: auth.access_of(&a.user), kind: CallerKind::User }
+    } else if let Some(user) = openecraft_auth::external::access_user(headers).and_then(|u| crate::cloudflare::user(&mut auth, &u)) {
+        Caller { user: Some(user.name.clone()), access: auth.access_of(&user), kind: CallerKind::User }
+    } else if token.is_none() && !auth.access.config.policy.anonymous_access().is_empty() {
+        Caller { user: None, access: auth.access.config.policy.anonymous_access(), kind: CallerKind::Anonymous }
     } else {
         return Err(AppError::new(StatusCode::UNAUTHORIZED, "missing or wrong access token".into()));
     };
+    Ok(caller)
+}
+
+/// Who is calling, and the projects with expired sessions removed.
+#[track_caller]
+fn server<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<(Timed<'a, Server>, Caller)> {
+    let caller = authenticate(state, headers)?;
+    let mut server = lock_server(state);
+    server.sessions.expire(Instant::now());
     Ok((server, caller))
 }
 
@@ -417,21 +446,16 @@ impl Server {
         Ok(Opened { session, first_id, snapshot, rights: rights.into_iter().collect() })
     }
 
-    /// The grants on a project and the roles `caller` may give.
-    fn project_access(&self, name: &str, caller: &Caller) -> ProjectAccess {
-        let policy = &self.access.config.policy;
-        let roles = policy.role_names().into_iter().filter(|r| policy.rights_of(r).is_some_and(|rights| rights.iter().all(|x| caller.may(name, *x)))).collect();
-        ProjectAccess { grants: policy.grants_on(name), roles }
-    }
 }
 
 async fn index(State(state): State<AppState>) -> String {
-    let server = lock_server(&state);
+    let projects = lock_server(&state).store.len();
+    let auth = lock_auth(&state);
     format!(
         "OpenECraft project server {}\n\n{} projects, {}\n\nAPI: {API_PREFIX}/info, {API_PREFIX}/projects, {API_PREFIX}/projects/{{name}}\nWeb page: start the server with --web\n",
         env!("CARGO_PKG_VERSION"),
-        server.store.len(),
-        if server.open_access(&state.token) { "open access" } else { "access with token or user account" }
+        projects,
+        if auth.open_access(&state.token) { "open access" } else { "access with token or user account" }
     )
 }
 
@@ -439,10 +463,10 @@ async fn index(State(state): State<AppState>) -> String {
 /// may see, who they are and what they may do.
 async fn info(State(state): State<AppState>, headers: HeaderMap) -> Json<ServerInfo> {
     let mut info = ServerInfo { name: "OpenECraft project server".into(), version: env!("CARGO_PKG_VERSION").into(), web: state.web, ..Default::default() };
-    if let Ok((server, caller)) = server(&state, &headers) {
-        info.projects = server.store.names().filter(|name| caller.may(name, ProjectRight::View)).count();
+    if let Ok(caller) = authenticate(&state, &headers) {
+        info.projects = lock_server(&state).store.names().filter(|name| caller.may(name, ProjectRight::View)).count();
         info.user = match (&caller.user, caller.kind) {
-            (Some(name), _) => server.users.accounts.iter().find(|a| &a.user.name == name).map(|a| a.user.clone()),
+            (Some(name), _) => lock_auth(&state).users.accounts.iter().find(|a| &a.user.name == name).map(|a| a.user.clone()),
             (None, CallerKind::Token) => Some(ProjectUser { name: TOKEN_USER.into(), role: Some(ProjectRole::Admin), ..Default::default() }),
             _ => None,
         };
@@ -481,7 +505,7 @@ async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body): J
     }
     let req: CreateRequest = serde_json::from_value(body).map_err(|e| AppError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("invalid request: {e}")))?;
     let (mut server, mut caller) = server(&state, &headers)?;
-    let user = caller.name(&req.user, &server.users)?;
+    let user = caller.name(&req.user, &lock_auth(&state).users)?;
     if !caller.may(&req.name, ProjectRight::Create) {
         return Err(AppError::new(StatusCode::FORBIDDEN, format!("you may not create project '{}'", req.name)));
     }
@@ -491,25 +515,38 @@ async fn create(State(state): State<AppState>, headers: HeaderMap, Json(body): J
     if let Some(existing) = server.store.taken(&req.name) {
         return Err(AppError::new(StatusCode::CONFLICT, format!("project '{existing}' already exists")).code(error_codes::NAME_CONFLICT));
     }
-    let opened = server.create(&mut caller, &headers, &req.name, &user, req.project, None)?;
+    let opened = server.create(&state, &mut caller, &headers, NewProject { name: &req.name, user: &user, project: req.project, from: None })?;
     Ok((StatusCode::CREATED, Json(opened)))
+}
+
+/// A project to add to the server.
+struct NewProject<'a> {
+    name: &'a str,
+    /// Who creates it.
+    user: &'a str,
+    project: Project,
+    /// The project it is a copy of.
+    from: Option<CopySource>,
 }
 
 impl Server {
     /// Stores `project` as the new project `name` (checked and free) and opens it for
     /// `user`. If a step fails, the project is not left on the server.
-    fn create(&mut self, caller: &mut Caller, headers: &HeaderMap, name: &str, user: &str, project: Project, from: Option<CopySource>) -> Result<Opened> {
+    fn create(&mut self, state: &AppState, caller: &mut Caller, headers: &HeaderMap, new: NewProject<'_>) -> Result<Opened> {
+        let NewProject { name, user, project, from } = new;
         self.store.create(name, project, user, openecraft_auth::unix_now(), from)?;
         // A signed-in user manages the projects they create.
         if let Some(owner) = caller.user.clone().filter(|_| !caller.may(name, ProjectRight::ManageAccess)) {
-            let mut policy = self.access.config.policy.clone();
+            let mut auth = lock_auth(state);
+            let mut policy = auth.access.config.policy.clone();
             let owner_grant = Grant::new(Subject::User(owner), ProjectRole::Manager.name(), name);
             policy.grants.push(owner_grant.clone());
-            if let Err(e) = self.access.set_policy(policy) {
+            if let Err(e) = auth.access.set_policy(policy) {
                 self.store.delete(name)?;
                 return Err(AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e));
             }
             caller.access = std::mem::take(&mut caller.access).with(Policy::default().access(&Default::default(), &[owner_grant]));
+            drop(auth);
         }
         log::info!("{user} created {name}");
         let rights = caller.rights(name);
@@ -550,7 +587,7 @@ async fn save_properties(State(state): State<AppState>, headers: HeaderMap, Path
     let (mut server, caller) = server(&state, &headers)?;
     let name = canonical(&server, name);
     caller.need(&name, ProjectRight::EditProject)?;
-    let user = caller.name(&req.user, &server.users)?;
+    let user = caller.name(&req.user, &lock_auth(&state).users)?;
     let entry = server.store.get(&name).ok_or_else(|| not_found(&name))?;
     if let Some(l) = server.sessions.locks(&name).into_iter().find(|l| l.target == Target::Project) {
         return Err(AppError::new(StatusCode::CONFLICT, format!("the project data is locked by {}", l.user)).code(error_codes::LOCKED));
@@ -572,7 +609,7 @@ async fn copy(State(state): State<AppState>, headers: HeaderMap, Path(name): Pat
     let (mut server, mut caller) = server(&state, &headers)?;
     let name = canonical(&server, name);
     caller.see(&name)?;
-    let user = caller.name(&req.user, &server.users)?;
+    let user = caller.name(&req.user, &lock_auth(&state).users)?;
     if !caller.may(&req.name, ProjectRight::Create) {
         return Err(AppError::new(StatusCode::FORBIDDEN, format!("you may not create project '{}'", req.name)));
     }
@@ -588,7 +625,7 @@ async fn copy(State(state): State<AppState>, headers: HeaderMap, Path(name): Pat
     }
     let from = CopySource { name: name.clone(), revision: entry.revision };
     let project = copy_of(&entry.project, req.info, req.records);
-    let opened = server.create(&mut caller, &headers, &req.name, &user, project, Some(from))?;
+    let opened = server.create(&state, &mut caller, &headers, NewProject { name: &req.name, user: &user, project, from: Some(from) })?;
     log::info!("{user} copied {name} to {}", req.name);
     Ok((StatusCode::CREATED, Json(opened)))
 }
@@ -604,10 +641,11 @@ async fn delete_project(State(state): State<AppState>, headers: HeaderMap, Path(
     }
     server.store.delete(&name)?;
     server.views.remove(&name);
-    let mut policy = server.access.config.policy.clone();
+    let mut auth = lock_auth(&state);
+    let mut policy = auth.access.config.policy.clone();
     if !policy.grants_on(&name).is_empty() {
         policy.set_grants_on(&name, Vec::new());
-        server.access.set_policy(policy).map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        auth.access.set_policy(policy).map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
     log::info!("{} deleted {name}", caller.user.as_deref().unwrap_or("token"));
     Ok(StatusCode::NO_CONTENT)
@@ -624,7 +662,7 @@ async fn open(State(state): State<AppState>, headers: HeaderMap, Path(name): Pat
     let (mut server, caller) = server(&state, &headers)?;
     let name = canonical(&server, name);
     caller.see(&name)?;
-    let user = caller.name(&req.user, &server.users)?;
+    let user = caller.name(&req.user, &lock_auth(&state).users)?;
     let owner = owner(&headers, &caller);
     Ok(Json(server.open(&name, &user, caller.rights(&name), owner)?))
 }
@@ -901,7 +939,7 @@ async fn save_inspection(
     }
     {
         let (mut server, caller) = server(&state, &headers)?;
-        let user = caller.name(&req.user, &server.users)?;
+        let user = caller.name(&req.user, &lock_auth(&state).users)?;
         let entry = server.store.get(&name).ok_or_else(|| not_found(&name))?;
         let stored = &entry.project.inspection;
         let rev = match &record {
@@ -954,17 +992,19 @@ async fn project_access(State(state): State<AppState>, headers: HeaderMap, Path(
     let name = canonical(&server, name);
     caller.need(&name, ProjectRight::ManageAccess)?;
     server.exists(&name)?;
-    Ok(Json(server.project_access(&name, &caller)))
+    let access = lock_auth(&state).project_access(&name, &caller);
+    Ok(Json(access))
 }
 
 /// Replaces the grants on the project. Nobody gives rights they do not have.
 async fn save_project_access(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(grants): Json<Vec<Grant>>) -> Result<Json<ProjectAccess>> {
-    let (mut server, caller) = server(&state, &headers)?;
+    let (server, caller) = server(&state, &headers)?;
     let name = canonical(&server, name);
     caller.need(&name, ProjectRight::ManageAccess)?;
     server.exists(&name)?;
-    let allowed = server.project_access(&name, &caller).roles;
-    let old = server.access.config.policy.grants_on(&name);
+    let mut auth = lock_auth(&state);
+    let allowed = auth.project_access(&name, &caller).roles;
+    let old = auth.access.config.policy.grants_on(&name);
     for g in grants.iter().chain(&old) {
         if !allowed.iter().any(|r| r.eq_ignore_ascii_case(g.role.trim())) {
             return Err(AppError::new(StatusCode::FORBIDDEN, format!("you may not give or take the role '{}'", g.role.trim())));
@@ -974,11 +1014,11 @@ async fn save_project_access(State(state): State<AppState>, headers: HeaderMap, 
     if !caller.may(SERVER, ProjectRight::Administer) && !denials(&old, &name).is_subset(&denials(&grants, &name)) {
         return Err(AppError::new(StatusCode::FORBIDDEN, "only administrators lift denials".into()));
     }
-    let mut policy = server.access.config.policy.clone();
+    let mut policy = auth.access.config.policy.clone();
     policy.set_grants_on(&name, grants);
-    server.access.set_policy(policy).map_err(bad)?;
+    auth.access.set_policy(policy).map_err(bad)?;
     log::info!("access to {name} changed by {}", caller.user.as_deref().unwrap_or("token"));
-    Ok(Json(server.project_access(&name, &caller)))
+    Ok(Json(auth.project_access(&name, &caller)))
 }
 
 /// The denials among grants on the project `name`, comparable.
@@ -996,16 +1036,16 @@ async fn password_matches(password: &str, hash: Option<&str>) -> bool {
 /// directories; a directory user gets an account (role, groups, sessions) on the
 /// first sign-in.
 async fn login(State(state): State<AppState>, ClientIp(client): ClientIp, Json(req): Json<LoginRequest>) -> Result<Json<LoginResponse>> {
-    if let Some(wait) = lock_server(&state).throttle.wait(&req.user, client, Instant::now()) {
+    if let Some(wait) = lock_auth(&state).throttle.wait(&req.user, client, Instant::now()) {
         return Err(AppError::new(StatusCode::TOO_MANY_REQUESTS, format!("too many failed sign-ins, try again in {wait} s")));
     }
     let refused = || {
-        lock_server(&state).throttle.failed(&req.user, client, Instant::now());
+        lock_auth(&state).throttle.failed(&req.user, client, Instant::now());
         log::warn!("failed sign-in of '{}'", req.user.trim());
         AppError::new(StatusCode::UNAUTHORIZED, "wrong user name or password".into())
     };
     let (local, directories) = {
-        let mut server = lock_server(&state);
+        let mut server = lock_auth(&state);
         let local = server.users.find_mut(&req.user).filter(|a| req.provider.trim().is_empty() && a.user.provider.is_empty()).map(|a| a.password.clone());
         (local, server.access.config.directories.clone())
     };
@@ -1015,7 +1055,7 @@ async fn login(State(state): State<AppState>, ClientIp(client): ClientIp, Json(r
         if !password_matches(&req.password, local.as_deref()).await {
             return Err(refused());
         }
-        let mut server = lock_server(&state);
+        let mut server = lock_auth(&state);
         // The password may have changed meanwhile.
         let account = server.users.find_mut(&req.user).filter(|a| Some(&a.password) == local.as_ref()).ok_or_else(refused)?;
         let token = openecraft_auth::start_session(&mut account.sessions, openecraft_auth::unix_now());
@@ -1031,7 +1071,7 @@ async fn login(State(state): State<AppState>, ClientIp(client): ClientIp, Json(r
         Err(SignInError::Unavailable(e)) => return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, e)),
         Err(_) => return Err(refused()),
     };
-    let mut server = lock_server(&state);
+    let mut server = lock_auth(&state);
     let account = match server.users.find_mut(&identity.name) {
         Some(a) if a.user.provider.eq_ignore_ascii_case(&identity.provider) => a,
         Some(_) => return Err(AppError::new(StatusCode::CONFLICT, format!("the name '{}' belongs to another account", identity.name)).code(error_codes::NAME_CONFLICT)),
@@ -1054,7 +1094,7 @@ async fn login(State(state): State<AppState>, ClientIp(client): ClientIp, Json(r
 /// Restores only a user's sign-in, never the server token or anonymous access.
 /// Reading it neither creates a token nor extends its absolute lifetime.
 async fn current_account(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
-    let server = lock_server(&state);
+    let server = lock_auth(&state);
     let token = presented(&headers).filter(|t| !state.token.as_ref().is_some_and(|root| token_matches(t, root)));
     let user = token.and_then(|t| server.users.by_token(t)).map(|a| a.user.clone())
         .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "a signed-in user session is required".into()))?;
@@ -1064,12 +1104,17 @@ async fn current_account(State(state): State<AppState>, headers: HeaderMap) -> R
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<StatusCode> {
     let Some(token) = presented(&headers).map(str::to_string) else { return Ok(StatusCode::NO_CONTENT) };
-    let mut server = lock_server(&state);
-    let ended = server.users.accounts.iter_mut().any(|a| openecraft_auth::end_session(&mut a.sessions, &token));
+    let ended = {
+        let mut auth = lock_auth(&state);
+        let ended = auth.users.accounts.iter_mut().any(|a| openecraft_auth::end_session(&mut a.sessions, &token));
+        if ended {
+            auth.users.save()?;
+        }
+        ended
+    };
     if ended {
-        server.users.save()?;
         // The projects opened with this sign-in are closed and their locks released.
-        let closed = server.sessions.close_owned(&openecraft_auth::sha256_hex(token.as_bytes()));
+        let closed = lock_server(&state).sessions.close_owned(&openecraft_auth::sha256_hex(token.as_bytes()));
         if closed > 0 {
             log::info!("{closed} project sessions closed on signing out");
         }
@@ -1078,13 +1123,15 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Sta
 }
 
 async fn list_users(State(state): State<AppState>, ClientIp(client): ClientIp, headers: HeaderMap) -> Result<Json<Vec<ProjectUser>>> {
-    let (server, caller) = server(&state, &headers)?;
+    let caller = authenticate(&state, &headers)?;
+    let auth = lock_auth(&state);
     caller.admin(client)?;
-    Ok(Json(server.users.accounts.iter().map(|a| a.user.clone()).collect()))
+    Ok(Json(auth.users.accounts.iter().map(|a| a.user.clone()).collect()))
 }
 
 async fn save_user(State(state): State<AppState>, ClientIp(client): ClientIp, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<UserUpdate>) -> Result<Json<ProjectUser>> {
-    let (mut server, caller) = server(&state, &headers)?;
+    let caller = authenticate(&state, &headers)?;
+    let mut auth = lock_auth(&state);
     caller.admin(client)?;
     let name = user(&name)?;
     if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -1099,17 +1146,17 @@ async fn save_user(State(state): State<AppState>, ClientIp(client): ClientIp, he
     };
     let groups = req.groups.map(|g| g.into_iter().map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect::<Vec<_>>());
     // The account as it will be: administrators by role, grant or group count.
-    let mut after = server.user_list();
+    let mut after = auth.user_list();
     for u in after.iter_mut().filter(|u| u.name.eq_ignore_ascii_case(&name)) {
         u.role = req.role;
         if let Some(g) = groups.clone().filter(|_| u.provider.is_empty()) {
             u.groups = g;
         }
     }
-    if server.loses_admin(&state.token, &server.access.config.policy, &after) {
+    if auth.loses_admin(&state.token, &auth.access.config.policy, &after) {
         return Err(AppError::new(StatusCode::CONFLICT, "the last administrator cannot be demoted".into()));
     }
-    let user = match server.users.find_mut(&name) {
+    let user = match auth.users.find_mut(&name) {
         Some(a) => {
             if !a.user.provider.is_empty() && hash.is_some() {
                 return Err(bad(format!("'{name}' signs in with directory {}, which keeps the password", a.user.provider)));
@@ -1127,55 +1174,60 @@ async fn save_user(State(state): State<AppState>, ClientIp(client): ClientIp, he
         }
         None => {
             let password = hash.ok_or_else(|| bad("a new user needs a password"))?;
-            let granted = server.access.config.policy.grants.iter().any(|g| matches!(&g.subject, Subject::User(u) if u.eq_ignore_ascii_case(&name)));
+            let granted = auth.access.config.policy.grants.iter().any(|g| matches!(&g.subject, Subject::User(u) if u.eq_ignore_ascii_case(&name)));
             // Without role, groups or grants of their own the account could do nothing.
             if req.role.is_none() && groups.as_ref().is_none_or(Vec::is_empty) && !granted {
                 return Err(bad("a new user needs a role (viewer, reviewer, editor, manager or admin), groups or grants in the access settings"));
             }
             let user = ProjectUser { name: name.clone(), role: req.role, projects: req.projects, groups: groups.unwrap_or_default(), ..Default::default() };
-            server.users.accounts.push(Account { user: user.clone(), password, sessions: Vec::new() });
+            auth.users.accounts.push(Account { user: user.clone(), password, sessions: Vec::new() });
             user
         }
     };
-    server.users.save()?;
+    auth.users.save()?;
     log::info!("user {name} saved");
     Ok(Json(user))
 }
 
 async fn delete_user(State(state): State<AppState>, ClientIp(client): ClientIp, headers: HeaderMap, Path(name): Path<String>) -> Result<StatusCode> {
-    let (mut server, caller) = server(&state, &headers)?;
-    caller.admin(client)?;
-    let after: Vec<ProjectUser> = server.user_list().into_iter().filter(|u| !u.name.eq_ignore_ascii_case(name.trim())).collect();
-    if server.loses_admin(&state.token, &server.access.config.policy, &after) {
-        return Err(AppError::new(StatusCode::CONFLICT, "the last administrator cannot be deleted".into()));
+    let caller = authenticate(&state, &headers)?;
+    {
+        let mut auth = lock_auth(&state);
+        caller.admin(client)?;
+        let after: Vec<ProjectUser> = auth.user_list().into_iter().filter(|u| !u.name.eq_ignore_ascii_case(name.trim())).collect();
+        if auth.loses_admin(&state.token, &auth.access.config.policy, &after) {
+            return Err(AppError::new(StatusCode::CONFLICT, "the last administrator cannot be deleted".into()));
+        }
+        let before = auth.users.accounts.len();
+        auth.users.accounts.retain(|a| !a.user.name.eq_ignore_ascii_case(name.trim()));
+        if auth.users.accounts.len() == before {
+            return Err(AppError::new(StatusCode::NOT_FOUND, format!("user '{name}' not found")));
+        }
+        auth.users.save()?;
     }
-    let before = server.users.accounts.len();
-    server.users.accounts.retain(|a| !a.user.name.eq_ignore_ascii_case(name.trim()));
-    if server.users.accounts.len() == before {
-        return Err(AppError::new(StatusCode::NOT_FOUND, format!("user '{name}' not found")));
-    }
-    server.users.save()?;
     // A deleted user keeps no project open and no page locked.
-    let closed = server.sessions.close_user(&name);
+    let closed = lock_server(&state).sessions.close_user(&name);
     log::info!("user {} deleted ({closed} project sessions closed)", name.trim());
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn access(State(state): State<AppState>, ClientIp(client): ClientIp, headers: HeaderMap) -> Result<Json<Settings<ProjectRight>>> {
-    let (server, caller) = server(&state, &headers)?;
+    let caller = authenticate(&state, &headers)?;
+    let auth = lock_auth(&state);
     caller.admin(client)?;
-    Ok(Json(server.access.settings()))
+    Ok(Json(auth.access.settings()))
 }
 
 async fn save_access(State(state): State<AppState>, ClientIp(client): ClientIp, headers: HeaderMap, Json(policy): Json<Policy<ProjectRight>>) -> Result<Json<Settings<ProjectRight>>> {
-    let (mut server, caller) = server(&state, &headers)?;
+    let caller = authenticate(&state, &headers)?;
+    let mut auth = lock_auth(&state);
     caller.admin(client)?;
-    if server.loses_admin(&state.token, &policy, &server.user_list()) {
+    if auth.loses_admin(&state.token, &policy, &auth.user_list()) {
         return Err(AppError::new(StatusCode::CONFLICT, "the access settings would leave nobody who manages users".into()));
     }
-    server.access.set_policy(policy).map_err(bad)?;
+    auth.access.set_policy(policy).map_err(bad)?;
     log::info!("access settings changed by {}", caller.user.as_deref().unwrap_or("token"));
-    Ok(Json(server.access.settings()))
+    Ok(Json(auth.access.settings()))
 }
 
 /// `?limit=`: ended sessions to answer with (default [`SESSIONS_SHOWN`]).
@@ -1209,28 +1261,31 @@ async fn sessions(State(state): State<AppState>, ClientIp(client): ClientIp, hea
 }
 
 async fn directories(State(state): State<AppState>, ClientIp(client): ClientIp, headers: HeaderMap) -> Result<Json<Vec<DirectoryEntry>>> {
-    let (server, caller) = server(&state, &headers)?;
+    let caller = authenticate(&state, &headers)?;
+    let auth = lock_auth(&state);
     caller.admin(client)?;
-    Ok(Json(server.access.config.directories.iter().map(DirectoryEntry::of).collect()))
+    Ok(Json(auth.access.config.directories.iter().map(DirectoryEntry::of).collect()))
 }
 
 /// Creates or changes a directory users sign in with.
 async fn put_directory(State(state): State<AppState>, ClientIp(client): ClientIp, headers: HeaderMap, Path(id): Path<String>, Json(d): Json<Directory>) -> Result<Json<DirectoryEntry>> {
-    let (mut server, caller) = server(&state, &headers)?;
+    let caller = authenticate(&state, &headers)?;
+    let mut auth = lock_auth(&state);
     caller.admin(client)?;
-    let d = admin::directory_of(&server.access.config.directories, &id, d).map_err(bad)?;
-    let list = admin::with_directory(&server.access.config.directories, d.clone());
-    server.access.set_directories(list).map_err(bad)?;
+    let d = admin::directory_of(&auth.access.config.directories, &id, d).map_err(bad)?;
+    let list = admin::with_directory(&auth.access.config.directories, d.clone());
+    auth.access.set_directories(list).map_err(bad)?;
     log::info!("saved directory {} ({})", d.id, caller.user.as_deref().unwrap_or("token"));
     Ok(Json(DirectoryEntry::of(&d)))
 }
 
 /// Removes a directory; its users keep their accounts but cannot sign in.
 async fn delete_directory(State(state): State<AppState>, ClientIp(client): ClientIp, headers: HeaderMap, Path(id): Path<String>) -> Result<StatusCode> {
-    let (mut server, caller) = server(&state, &headers)?;
+    let caller = authenticate(&state, &headers)?;
+    let mut auth = lock_auth(&state);
     caller.admin(client)?;
-    let list = admin::without_directory(&server.access.config.directories, &id).ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, format!("directory '{id}' not found")))?;
-    server.access.set_directories(list).map_err(bad)?;
+    let list = admin::without_directory(&auth.access.config.directories, &id).ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, format!("directory '{id}' not found")))?;
+    auth.access.set_directories(list).map_err(bad)?;
     log::info!("deleted directory {id} ({})", caller.user.as_deref().unwrap_or("token"));
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1238,9 +1293,9 @@ async fn delete_directory(State(state): State<AppState>, ClientIp(client): Clien
 /// Tests the settings of a directory (saved or not).
 async fn test_directory(State(state): State<AppState>, ClientIp(client): ClientIp, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<DirectoryTestRequest>) -> Result<Json<DirectoryTest>> {
     let d = {
-        let (server, caller) = server(&state, &headers)?;
+        let caller = authenticate(&state, &headers)?;
         caller.admin(client)?;
-        admin::directory_of(&server.access.config.directories, &id, req.directory).map_err(bad)?
+        admin::directory_of(&lock_auth(&state).access.config.directories, &id, req.directory).map_err(bad)?
     };
     Ok(Json(admin::test_directory(&d, &req.name, &req.password).await))
 }
