@@ -53,7 +53,7 @@ fn app(token: Option<&str>) -> Router {
 
 fn app_with(token: Option<&str>, web: bool) -> Router {
     let server = Server { store: Store::in_memory(), sessions: Sessions::default(), users: Users::default(), access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
-    router(AppState { server: Arc::new(Mutex::new(server)), token: token.map(String::from), web, legal: Arc::new(legal()), cloudflare: None, trusted_proxies: Default::default() })
+    router(AppState { server: Arc::new(Mutex::new(server)), token: token.map(String::from), web, legal: Arc::new(legal()), external: None, trusted_proxies: Default::default() })
 }
 
 async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: String) -> (StatusCode, String) {
@@ -408,7 +408,7 @@ async fn directory_sign_in() {
     };
     server.access.config.directories.push(corp);
     server.users.set_admin("root", "root-password").unwrap();
-    let app = router(AppState { server: Arc::new(Mutex::new(server)), token: None, web: false, legal: Arc::default(), cloudflare: None, trusted_proxies: Default::default() });
+    let app = router(AppState { server: Arc::new(Mutex::new(server)), token: None, web: false, legal: Arc::default(), external: None, trusted_proxies: Default::default() });
     // A directory alone makes the server private.
     let (s, _) = call(&app, "GET", "/api/v1/projects", None, String::new()).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
@@ -757,7 +757,7 @@ async fn current_account_does_not_renew_tokens_and_rejects_expired_sessions() {
     let mut users = Users::default();
     users.accounts = accounts.clone();
     let server = Server { store: Store::in_memory(), sessions: Sessions::default(), users, access: AccessFile::in_memory(Default::default()), throttle: Throttle::default(), views: Views::default() };
-    let state = AppState { server: Arc::new(Mutex::new(server)), token: Some(TOKEN.into()), web: false, legal: Arc::default(), cloudflare: None, trusted_proxies: Default::default() };
+    let state = AppState { server: Arc::new(Mutex::new(server)), token: Some(TOKEN.into()), web: false, legal: Arc::default(), external: None, trusted_proxies: Default::default() };
     let app = router(state.clone());
     for _ in 0..2 {
         let request = Request::builder().uri("/api/v1/session").header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty()).unwrap();

@@ -32,6 +32,7 @@ mod views;
 mod web;
 
 use clap::Parser;
+use openecraft_auth::external::ExternalAuth;
 use std::sync::{Arc, Mutex};
 
 #[tokio::main]
@@ -94,8 +95,8 @@ async fn main() {
     if openecraft_auth::server_config::secret_on_command_line(std::env::args(), "--token") {
         log::warn!("--token on the command line can be read by other users of this machine: use OPENECRAFT_PROJECT_TOKEN or the configuration file");
     }
-    let cloudflare = access.config.cloudflare_access.clone().map(|c| Arc::new(openecraft_auth::cloudflare::Verifier::new(c)));
-    if token.is_none() && users.accounts.is_empty() && access.config.directories.is_empty() && cloudflare.is_none() {
+    let external: Option<Arc<dyn ExternalAuth>> = access.config.cloudflare_access.clone().map(|c| Arc::new(openecraft_auth::cloudflare::Verifier::new(c)) as Arc<dyn ExternalAuth>);
+    if token.is_none() && users.accounts.is_empty() && access.config.directories.is_empty() && external.is_none() {
         log::warn!("no access token, user accounts or directories: everyone who reaches the server can change its projects");
     }
     let history = match history::History::open(&args.data) {
@@ -106,9 +107,9 @@ async fn main() {
         }
     };
     let server = routes::Server { store, sessions: sessions::Sessions::with_history(history), users, access, throttle: Default::default(), views: Default::default() };
-    let state = routes::AppState { server: Arc::new(Mutex::new(server)), token, web: args.web, legal: Arc::new(args.legal), cloudflare, trusted_proxies: openecraft_auth::TrustedProxies(args.trusted_proxies) };
-    if let Some(verifier) = state.cloudflare.clone() {
-        tokio::spawn(async move { verifier.prefetch().await });
+    let state = routes::AppState { server: Arc::new(Mutex::new(server)), token, web: args.web, legal: Arc::new(args.legal), external, trusted_proxies: openecraft_auth::TrustedProxies(args.trusted_proxies) };
+    if let Some(provider) = state.external.clone() {
+        tokio::spawn(async move { provider.warm_up().await });
     }
     let listener = match tokio::net::TcpListener::bind(args.bind).await {
         Ok(l) => l,

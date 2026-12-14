@@ -45,7 +45,7 @@ fn state() -> AppState {
     let mut access = AccessFile::in_memory(Default::default());
     access.config.policy.grants.push(Grant::new(Subject::Group("cf:Engineering".into()), "viewer", ""));
     let server = crate::routes::Server { store: Store::in_memory(), sessions: Sessions::default(), users: Users::default(), access, throttle: Throttle::default(), views: Views::default() };
-    AppState { server: Arc::new(Mutex::new(server)), token: None, web: false, legal: Arc::default(), cloudflare: Some(Arc::new(verifier())), trusted_proxies: Default::default() }
+    AppState { server: Arc::new(Mutex::new(server)), token: None, web: false, legal: Arc::default(), external: Some(Arc::new(verifier())), trusted_proxies: Default::default() }
 }
 
 async fn call(app: &Router, uri: &str, headers: &[(&str, &str)]) -> (StatusCode, String) {

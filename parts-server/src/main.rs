@@ -178,8 +178,8 @@ async fn main() {
         log::info!("dashboard {} (start options)", if shown { "shown" } else { "hidden" });
     }
     let state = routes::AppState::new(store, token, access).with_registration(args.registration).with_dashboard(args.dashboard).with_legal(args.legal).with_trusted_proxies(args.trusted_proxies);
-    if let Some(verifier) = state.cloudflare.clone() {
-        tokio::spawn(async move { verifier.prefetch().await });
+    if let Some(provider) = state.external.clone() {
+        tokio::spawn(async move { provider.warm_up().await });
     }
     let listener = tokio::net::TcpListener::bind(args.bind).await.unwrap_or_else(|e| fail(format!("cannot listen on {}: {e}", args.bind)));
     match &args.base_path {

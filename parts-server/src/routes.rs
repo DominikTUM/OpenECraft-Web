@@ -15,6 +15,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use openecraft_auth::admin::{self, DirectoryEntry, DirectoryTestRequest};
 use openecraft_auth::cloudflare::Verifier;
+use openecraft_auth::external::ExternalAuth;
 use openecraft_auth::{AccessConfig, AccessFile, ClientIp, Directory, SignInError, Throttle, TrustedProxies};
 use openecraft_parts::access::{groups_of, with_groups, Access, Grant, Group, Policy, Right, Settings, Subject, SERVER};
 use openecraft_parts::api::error_codes;
@@ -55,8 +56,8 @@ pub struct AppState {
     pub dashboard: Option<bool>,
     /// The legal notice of the operator, shown by the web page.
     pub legal: Arc<openecraft_parts::legal::LegalNotice>,
-    /// Checks the tokens of Cloudflare Access (`cloudflare_access` of the access settings).
-    pub cloudflare: Option<Arc<Verifier>>,
+    /// Checks the tokens of an identity provider outside the server (Cloudflare Access: `cloudflare_access` of the access settings).
+    pub external: Option<Arc<dyn ExternalAuth>>,
     /// Reverse proxies whose headers name the client (`--trusted-proxy`).
     pub trusted_proxies: TrustedProxies,
     /// Set while a compaction runs (`POST /compact`): only one at a time.
@@ -69,7 +70,7 @@ impl AppState {
     }
 
     pub fn new(store: Store, token: Option<String>, access: AccessFile<PartsRight>) -> AppState {
-        let cloudflare = access.config.cloudflare_access.clone().map(|c| Arc::new(Verifier::new(c)));
+        let external: Option<Arc<dyn ExternalAuth>> = access.config.cloudflare_access.clone().map(|c| Arc::new(Verifier::new(c)) as Arc<dyn ExternalAuth>);
         AppState {
             store: Arc::new(Mutex::new(store)),
             token,
@@ -80,7 +81,7 @@ impl AppState {
             dashboard: None,
             compacting: Arc::default(),
             legal: Arc::default(),
-            cloudflare,
+            external,
             trusted_proxies: TrustedProxies::default(),
         }
     }
@@ -88,7 +89,7 @@ impl AppState {
     /// Checks the tokens of Cloudflare Access with this verifier (keys without network).
     #[cfg(test)]
     pub fn with_cloudflare(self, verifier: Verifier) -> AppState {
-        AppState { cloudflare: Some(Arc::new(verifier)), ..self }
+        AppState { external: Some(Arc::new(verifier)), ..self }
     }
 
     pub fn with_trusted_proxies(self, proxies: Vec<std::net::IpAddr>) -> AppState {
@@ -222,7 +223,7 @@ pub fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(openecraft_parts::api::MAX_BODY))
         .layer(axum::middleware::from_fn_with_state(openecraft_parts::api::MAX_BODY, openecraft_auth::announced_size))
         .layer(axum::middleware::from_fn_with_state(state.clone(), signed_in_changes))
-        .layer(axum::middleware::from_fn_with_state(state.cloudflare.clone(), openecraft_auth::cloudflare::check_token))
+        .layer(axum::middleware::from_fn_with_state(state.external.clone(), openecraft_auth::external::check))
         .layer(axum::Extension(state.trusted_proxies.clone()))
         .layer(axum::middleware::map_response(openecraft_auth::json_errors))
         .layer(axum::middleware::map_response(openecraft_auth::security_headers))
@@ -287,7 +288,7 @@ fn caller(state: &AppState, headers: &HeaderMap) -> Caller {
         return Caller { user: Some(User { name: ADMIN.into(), role: Role::Admin, ..Default::default() }), access: Access::full(), unknown_token: false };
     }
     let user = token.and_then(|t| store(state).session(t).map(|a| a.user.clone()));
-    let access_user = openecraft_auth::cloudflare::access_user(headers);
+    let access_user = openecraft_auth::external::access_user(headers);
     let user = user.or_else(|| access_user.as_ref().and_then(|id| cloudflare::user(state, id)));
     let file = access_file(state);
     match user {
@@ -309,7 +310,7 @@ fn wrong_token() -> AppError {
 
 /// True if anybody can change the database.
 fn writable(state: &AppState, store: &Store) -> bool {
-    state.token.is_some() || state.cloudflare.is_some() || !store.accounts().is_empty() || !access_file(state).config.directories.is_empty()
+    state.token.is_some() || state.external.is_some() || !store.accounts().is_empty() || !access_file(state).config.directories.is_empty()
 }
 
 /// The signed in user (any role) and their rights.
@@ -1048,7 +1049,7 @@ async fn register(State(state): State<AppState>, ClientIp(client): ClientIp, Jso
         return Err(bad(format!("'{name}' cannot be used as a user name")));
     }
     // Email addresses are the names of the users of Cloudflare Access.
-    if state.cloudflare.is_some() && name.contains('@') {
+    if state.external.is_some() && name.contains('@') {
         return Err(bad(format!("'{name}' is reserved for a user of Cloudflare Access")));
     }
     openecraft_auth::check_password(&login.password).map_err(bad)?;

@@ -7,19 +7,18 @@
 //! qualified as `id:group`. The header alone proves nothing: servers reachable
 //! without Access get it from anybody.
 
-use crate::headers::TrustedProxies;
-use axum::extract::{ConnectInfo, Request, State};
+use crate::external::{BoxFuture, Incoming, Outcome};
+use axum::extract::{Request, State};
 use axum::http::header::{HOST, ORIGIN};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use openecraft_parts::access::{Identity, Provider};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -314,53 +313,39 @@ fn fetch_https(url: &str) -> Result<String, String> {
     resp.text().map(String::from).ok_or_else(|| "answer is not text".to_string())
 }
 
-/// The user of a checked token (JSON), set only by [`check_token`].
-pub const IDENTITY_HEADER: &str = "x-openecraft-access-identity";
-
 /// The user of a checked token: the identity and when Access signed the user in.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct AccessUser {
-    #[serde(flatten)]
-    pub identity: Identity,
-    #[serde(default)]
-    pub signed_in: u64,
-}
+pub type AccessUser = crate::external::ExternalUser;
+pub use crate::external::{access_user, IDENTITY_HEADER};
 
-/// Middleware of a server: refuses requests with a token of Access that is not valid
-/// and marks the others with the user of their token in [`IDENTITY_HEADER`], which
-/// clients cannot set. Without a verifier the token is ignored (the server is not
-/// behind Access).
-pub async fn check_token(State(verifier): State<Option<Arc<Verifier>>>, mut req: Request, next: Next) -> Response {
-    req.headers_mut().remove(IDENTITY_HEADER);
-    let token = req.headers().get(ASSERTION_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let (Some(verifier), Some(token)) = (verifier, token) else {
-        return next.run(req).await;
-    };
-    if !req.method().is_safe() && cross_site(req.headers(), from_trusted_proxy(&req)) {
-        log::warn!("refused a cross-site {} {} with a Cloudflare Access token", req.method(), req.uri().path());
-        return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
-    }
-    let refused = || (StatusCode::UNAUTHORIZED, "invalid Cloudflare Access token").into_response();
-    match verifier.identify(&token).await {
-        Ok(identity) => match HeaderValue::from_bytes(&serde_json::to_vec(&AccessUser { identity, signed_in: issued_at(&token) }).unwrap_or_default()) {
-            Ok(value) => {
-                req.headers_mut().insert(IDENTITY_HEADER, value);
+impl crate::external::ExternalAuth for Verifier {
+    fn authenticate<'a>(&'a self, request: Incoming<'a>) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            let Some(token) = request.headers.get(ASSERTION_HEADER).and_then(|v| v.to_str().ok()) else {
+                return Outcome::Absent;
+            };
+            if !request.method.is_safe() && cross_site(request.headers, request.trusted_proxy) {
+                log::warn!("refused a cross-site {} request with a Cloudflare Access token", request.method);
+                return Outcome::Refused { status: StatusCode::FORBIDDEN, message: "cross-site request refused".into() };
             }
-            Err(_) => return refused(),
-        },
-        Err(e) => {
-            log::warn!("refused a Cloudflare Access token: {e}");
-            return refused();
-        }
+            match Verifier::identify(self, token).await {
+                Ok(identity) => Outcome::User(AccessUser { identity, signed_in: issued_at(token) }),
+                Err(e) => {
+                    log::warn!("refused a Cloudflare Access token: {e}");
+                    Outcome::Refused { status: StatusCode::UNAUTHORIZED, message: "invalid Cloudflare Access token".into() }
+                }
+            }
+        })
     }
-    next.run(req).await
+
+    fn warm_up(&self) -> BoxFuture<'_, ()> {
+        Box::pin(Verifier::prefetch(self))
+    }
 }
 
-/// The request came from a [`TrustedProxies`] address (e.g. cloudflared), whose
-/// `X-Forwarded-Host` names the host the browser asked for.
-fn from_trusted_proxy(req: &Request) -> bool {
-    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    peer.is_some_and(|p| req.extensions().get::<TrustedProxies>().is_some_and(|t| t.0.contains(&p)))
+/// Middleware of a server behind Access: [`crate::external::check`] with the verifier as
+/// the provider.
+pub async fn check_token(State(verifier): State<Option<Arc<Verifier>>>, req: Request, next: Next) -> Response {
+    crate::external::check(State(verifier.map(|v| v as Arc<dyn crate::external::ExternalAuth>)), req, next).await
 }
 
 /// A browser sent the request from a page of another origin: the cookie of Access
@@ -376,11 +361,6 @@ pub fn cross_site(headers: &HeaderMap, trusted_proxy: bool) -> bool {
     let forwarded = text(FORWARDED_HOST).filter(|_| trusted_proxy).and_then(|v| v.split(',').next()).map(str::trim);
     let origin_host = origin.split_once("://").map(|(_, h)| h);
     !(origin_host.is_some() && [text(HOST.as_str()), forwarded].into_iter().flatten().any(|host| Some(host) == origin_host))
-}
-
-/// The user [`check_token`] found in the request.
-pub fn access_user(headers: &HeaderMap) -> Option<AccessUser> {
-    headers.get(IDENTITY_HEADER).and_then(|v| serde_json::from_slice(v.as_bytes()).ok())
 }
 
 #[cfg(test)]
