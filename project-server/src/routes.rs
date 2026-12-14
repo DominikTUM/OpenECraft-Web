@@ -25,7 +25,8 @@ use openecraft_view::ProjectView;
 use openecraft_web::TextQuery;
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+use crate::locking::Timed;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -328,13 +329,15 @@ fn presented(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(bearer_token).filter(|t| !t.is_empty())
 }
 
-fn lock_server(state: &AppState) -> MutexGuard<'_, Server> {
-    state.server.lock().unwrap_or_else(|e| e.into_inner())
+#[track_caller]
+fn lock_server(state: &AppState) -> Timed<'_, Server> {
+    crate::locking::lock(&state.server)
 }
 
 /// Checks the token (the server token or the session of a user) and returns the
 /// server with expired sessions removed and who is calling.
-fn server<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<(MutexGuard<'a, Server>, Caller)> {
+#[track_caller]
+fn server<'a>(state: &'a AppState, headers: &HeaderMap) -> Result<(Timed<'a, Server>, Caller)> {
     let mut server = lock_server(state);
     server.sessions.expire(Instant::now());
     let token = presented(headers);

@@ -39,9 +39,38 @@ blockiert, während der Lock gehalten wird.
 - **Benutzerverwaltung, Login und Provisionierung über externe Anmeldung:** `users.save()`
   schreibt eine Datei.
 
-Bei einem Projekt mit 1.000 Seiten dauert ein Save damit sehr wahrscheinlich Hunderte
-Millisekunden. In dieser Zeit wartet jede andere Anfrage, auch die Status-Abfragen aller anderen
-Projekte, die der Editor regelmäßig schickt. Gemessen ist das noch nicht (siehe Schritt 0).
+Dazu nimmt die Middleware `known_callers` für jede POST/PUT-Anfrage den Lock schon einmal zur
+Anmeldung, bevor der Handler ihn ein zweites Mal nimmt.
+
+### Ausgangswerte (Schritt 0, gemessen am 14.12.2026)
+
+Lasttest `load::tests::lock_baseline` (`cargo test --release -p openecraft-project-server --
+--ignored --nocapture lock_baseline`): Projekt mit 1.000 Seiten aus `bench_project`, Datenordner
+auf der Platte, 2 Worker-Threads, Release-Build, Sandbox mit 2 Kernen. Zwei Läufe, die Werte
+weichen um weniger als 15 % ab. Die Wartezeiten und Haltezeiten des Locks protokolliert der Server
+jetzt selbst (`locking.rs`: `debug`, Warnung ab 100 ms).
+
+| Anfrage | p50 ms | p95 ms | max ms | davon Lock gehalten (Ø ms) |
+| --- | --- | --- | --- | --- |
+| Projekt anlegen, 1.000 Seiten | 1.188 | – | – | – |
+| Öffnen (großes Projekt) | 286 | 345 | 345 | 224 |
+| Snapshot (großes Projekt) | 78 | 92 | 92 | 21 |
+| Eine Seite speichern (großes Projekt) | 521 | 614 | 614 | 356 |
+| Status (kleines Projekt), Server ruhig | 0,0 | 0,0 | 2,4 | 0,0 |
+| **Status (kleines Projekt), während das große gespeichert wird** | 0,1 | **329** | **412** | 0,0 |
+
+Was das heißt:
+
+- Ein Save des großen Projekts hält den Lock im Mittel 356 ms. Genau so lange warten alle
+  anderen Projekte: Der Status des kleinen Projekts steigt von unter 1 ms auf 329 ms (p95). Die
+  Wartezeit fällt in der Middleware `known_callers` an, nicht im Handler.
+- Öffnen hält den Lock 224 ms, fast nur wegen `reserve_ids`, das den ganzen Speicherpfad
+  (`save_tracked`) durchläuft, und wegen des Projekt-Klons für den Snapshot.
+- Etwa ein Drittel der Save-Zeit (JSON lesen und schreiben) liegt schon heute außerhalb des Locks.
+
+**Ziele für Schritt 7:** Status des kleinen Projekts während Saves des großen p95 unter 5 ms;
+Öffnen hält den Projekt-Lock unter 20 ms; die Save-Latenz des großen Projekts wird nicht
+schlechter.
 
 ## 2. Was erhalten bleiben muss (Invarianten)
 

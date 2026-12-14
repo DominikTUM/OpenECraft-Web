@@ -23,6 +23,9 @@
 
 mod cloudflare;
 mod history;
+#[cfg(test)]
+mod load;
+mod locking;
 mod routes;
 mod sessions;
 mod settings;
