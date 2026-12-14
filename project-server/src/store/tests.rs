@@ -275,3 +275,36 @@ fn the_server_uses_a_store_only_through_the_trait() {
     assert_eq!(store.len(), 1);
     assert!(store.delete("Annex").is_err());
 }
+
+#[test]
+fn reserving_ids_writes_the_state_file_only() {
+    let dir = temp_dir("reserve-only");
+    let mut store = Store::open(&dir).unwrap();
+    store.create("Plant", Project::default(), "anna", 100, None).unwrap();
+    let files = |dir: &Path| -> Vec<(PathBuf, std::time::SystemTime)> {
+        let mut found = Vec::new();
+        let mut stack = vec![dir.join("Plant")];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(d).unwrap() {
+                let (path, meta) = (e.as_ref().unwrap().path(), e.unwrap().metadata().unwrap());
+                if meta.is_dir() {
+                    stack.push(path);
+                } else {
+                    found.push((path, meta.modified().unwrap()));
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = files(&dir);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let first = store.reserve_ids("Plant").unwrap();
+    let second = store.reserve_ids("Plant").unwrap();
+    assert_eq!(second, first + ID_BLOCK);
+    assert_eq!(files(&dir), before, "no file of the project is written again");
+    assert!(store.reserve_ids("missing").is_err());
+    let reloaded = Store::open(&dir).unwrap();
+    assert_eq!(reloaded.get("Plant").unwrap().next_id, second + ID_BLOCK, "the counter is kept");
+    assert_eq!(reloaded.get("Plant").unwrap().project.next_id, second + ID_BLOCK);
+}

@@ -312,13 +312,23 @@ impl Store {
 
     /// Reserves [`ID_BLOCK`] object ids for a session; returns the first one.
     pub fn reserve_ids(&mut self, name: &str) -> io::Result<u64> {
-        let Some(old) = self.projects.get(name) else {
+        let Some(entry) = self.projects.get_mut(name) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, name.to_string()));
         };
-        let mut entry = old.clone();
+        // Only the counter changes, and it is kept in the state file, not in the project
+        // files: nothing of the project is cloned, compared or written again.
         let first = entry.next_id;
         entry.next_id += ID_BLOCK;
-        self.put(name, entry)?;
+        entry.project.next_id = entry.next_id;
+        if let Some(dir) = &self.dir {
+            let state = State { revision: entry.revision, next_id: entry.next_id, meta: entry.meta.clone(), copied_from: entry.copied_from.clone() };
+            let written = serde_json::to_string_pretty(&state).map_err(io::Error::other).and_then(|text| write(&dir.join(format!("{name}.{STATE_EXT}")), &text));
+            if let Err(e) = written {
+                entry.next_id = first;
+                entry.project.next_id = first;
+                return Err(e);
+            }
+        }
         Ok(first)
     }
 }
