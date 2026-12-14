@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   publish:
-    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease) }}
+    if: ${{ !github.event.repository.private && github.repository == 'nilres/OpenECraft' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

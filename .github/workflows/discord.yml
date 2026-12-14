@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   release:
-    if: ${{ github.event_name == 'release' && !github.event.release.prerelease && !github.event.repository.private }}
+    if: ${{ github.event_name == 'release' && !github.event.release.prerelease && !github.event.repository.private && github.repository == 'nilres/OpenECraft' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
