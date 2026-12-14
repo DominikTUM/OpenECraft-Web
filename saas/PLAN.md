@@ -196,10 +196,12 @@ OIDC-Token, Rollen aus Zitadel steuern Rechte im Project- und Parts-Service.
 
 **Fertig, wenn:** Zwei Organisationen arbeiten parallel und sehen nur ihre Daten.
 
-### Phase 4 – Zustandslose Services, Postgres + S3 (≈ 4–6 Wochen)
+### Phase 4 – Skalierbarer Speicher: Postgres + S3 (≈ 4–6 Wochen)
 
-Heute hält der Project-Server Projekte im Dateisystem und Revisionen, Locks und
-Sessions teilweise im Speicher – das erlaubt nur ein Replica.
+Heute lädt der Project-Server beim Start **alle** Projekte in den Speicher, schützt alles mit
+einem globalen Mutex und hält Sessions und Locks nur im Prozess (Details: `saas/ANALYSE.md`).
+Gleiche Replicas hinter einem Loadbalancer gehen damit nicht. Der Parts-Service wird
+zustandslos, der Project-Service bleibt zustandsbehaftet und wird nach Mandanten aufgeteilt.
 
 1. Im Project-Server einen `ProjectStore`-Trait aus `project-server/src/store.rs`
    herauslösen (Lesen, Schreiben einzelner Seiten/Records, Revision, Meta).
@@ -213,10 +215,13 @@ Sessions teilweise im Speicher – das erlaubt nur ein Replica.
 5. Parts-Service: SQLite → Postgres (gleiche Abfragen über sqlx), 3D-Modelle (STEP,
    IGES, …) nach S3.
 6. Migrationswerkzeug: bestehende Datenverzeichnisse in Postgres/S3 importieren.
-7. Project- und Parts-Service mit ≥ 2 Replicas, `PodDisruptionBudget`.
+7. Parts-Service mit ≥ 2 Replicas. Project-Service: ein Pod je Mandantengruppe (StatefulSet),
+   Routing nach `tenant_id` am Gateway; vorher Mutex je Projekt, Laden bei Bedarf statt beim
+   Start, `ProjectStore`-Trait (siehe `saas/ANALYSE.md`, Abschnitt 5).
 
-**Fertig, wenn:** Ein Pod lässt sich jederzeit löschen, ohne dass Sessions, Locks
-oder Daten verloren gehen.
+**Fertig, wenn:** Ein Parts-Pod lässt sich jederzeit löschen, ohne dass etwas verloren geht;
+ein Project-Pod startet nach einem Neustart in Sekunden wieder und die Editoren melden sich
+selbst neu an (Locks gehen dabei verloren, Daten nicht).
 
 ### Phase 5 – Serverseitige Jobs (≈ 3–4 Wochen)
 
