@@ -11,16 +11,21 @@
 //!   "roles": [{ "name": "checker", "rights": ["view", "review"] }],
 //!   "grants": [{ "subject": { "group": "corp:Engineering" }, "role": "editor", "scope": "Plant*" },
 //!              { "subject": { "group": "corp:Contractors" }, "role": "editor", "scope": "Secret*", "deny": true }],
-//!   "cloudflare_access": { "id": "cf", "team_domain": "yourteam.cloudflareaccess.com", "audience": ["<AUD tag>"], "groups_claim": "groups" }
+//!   "cloudflare_access": { "id": "cf", "team_domain": "yourteam.cloudflareaccess.com", "audience": ["<AUD tag>"], "groups_claim": "groups" },
+//!   "oidc": { "id": "oidc", "issuer": "https://auth.example.com", "audience": ["<client id or project>"],
+//!            "groups_claim": "urn:zitadel:iam:org:project:roles" }
 //! }
 //! ```
 
 use crate::cloudflare::CloudflareAccess;
 use crate::directory::Directory;
+use crate::external::ExternalAuth;
+use crate::oidc::{OidcAuth, OidcConfig};
 use openecraft_parts::access::{Group, Policy, Right, Settings};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, bound = "R: Right")]
@@ -48,6 +53,10 @@ pub struct AccessConfig<R: Right> {
     /// made by the user it names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloudflare_access: Option<CloudflareAccess>,
+    /// The OpenID Connect provider (Zitadel, Keycloak, …) whose bearer tokens clients send;
+    /// not together with `cloudflare_access`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcConfig>,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -64,6 +73,7 @@ impl<R: Right> Default for AccessConfig<R> {
             registration_approval: true,
             dashboard: true,
             cloudflare_access: None,
+            oidc: None,
         }
     }
 }
@@ -74,16 +84,35 @@ impl<R: Right> AccessConfig<R> {
         check_directories(&self.directories)?;
         if let Some(cf) = &self.cloudflare_access {
             cf.check()?;
-            check_access_id(&self.directories, cf)?;
+            check_access_id(&self.directories, "cloudflare_access", &cf.id)?;
+        }
+        if let Some(oidc) = &self.oidc {
+            oidc.check()?;
+            check_access_id(&self.directories, "oidc", &oidc.id)?;
+            if self.cloudflare_access.is_some() {
+                return Err("oidc and cloudflare_access cannot be set together: a server has one identity provider outside it".into());
+            }
         }
         check_groups(&self.groups)
     }
+
+    /// The identity provider outside the server, if the settings have one.
+    pub fn external_auth(&self) -> Option<Arc<dyn ExternalAuth>> {
+        if let Some(cf) = &self.cloudflare_access {
+            return Some(Arc::new(crate::cloudflare::Verifier::new(cf.clone())));
+        }
+        self.oidc.clone().map(|o| Arc::new(OidcAuth::new(o)) as Arc<dyn ExternalAuth>)
+    }
+
+    pub fn has_external_auth(&self) -> bool {
+        self.cloudflare_access.is_some() || self.oidc.is_some()
+    }
 }
 
-/// Directory users and Cloudflare Access users never share a provider id.
-fn check_access_id(directories: &[Directory], cf: &CloudflareAccess) -> Result<(), String> {
-    if directories.iter().any(|d| d.id.trim().eq_ignore_ascii_case(cf.id.trim())) {
-        return Err(format!("cloudflare_access: the id '{}' is the id of a directory", cf.id.trim()));
+/// Directory users and the users of an identity provider outside the server never share a provider id.
+fn check_access_id(directories: &[Directory], setting: &str, id: &str) -> Result<(), String> {
+    if directories.iter().any(|d| d.id.trim().eq_ignore_ascii_case(id.trim())) {
+        return Err(format!("{setting}: the id '{}' is the id of a directory", id.trim()));
     }
     Ok(())
 }
@@ -166,7 +195,10 @@ impl<R: Right> AccessFile<R> {
     pub fn set_directories(&mut self, directories: Vec<Directory>) -> Result<(), String> {
         check_directories(&directories)?;
         if let Some(cf) = &self.config.cloudflare_access {
-            check_access_id(&directories, cf)?;
+            check_access_id(&directories, "cloudflare_access", &cf.id)?;
+        }
+        if let Some(oidc) = &self.config.oidc {
+            check_access_id(&directories, "oidc", &oidc.id)?;
         }
         self.config.directories = directories;
         self.save().map_err(|e| format!("cannot store the access settings: {e}"))

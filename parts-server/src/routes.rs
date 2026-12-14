@@ -14,7 +14,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use openecraft_auth::admin::{self, DirectoryEntry, DirectoryTestRequest};
-use openecraft_auth::cloudflare::Verifier;
 use openecraft_auth::external::ExternalAuth;
 use openecraft_auth::{AccessConfig, AccessFile, ClientIp, Directory, SignInError, Throttle, TrustedProxies};
 use openecraft_parts::access::{groups_of, with_groups, Access, Grant, Group, Policy, Right, Settings, Subject, SERVER};
@@ -70,7 +69,7 @@ impl AppState {
     }
 
     pub fn new(store: Store, token: Option<String>, access: AccessFile<PartsRight>) -> AppState {
-        let external: Option<Arc<dyn ExternalAuth>> = access.config.cloudflare_access.clone().map(|c| Arc::new(Verifier::new(c)) as Arc<dyn ExternalAuth>);
+        let external = access.config.external_auth();
         AppState {
             store: Arc::new(Mutex::new(store)),
             token,
@@ -88,7 +87,7 @@ impl AppState {
 
     /// Checks the tokens of Cloudflare Access with this verifier (keys without network).
     #[cfg(test)]
-    pub fn with_cloudflare(self, verifier: Verifier) -> AppState {
+    pub fn with_cloudflare(self, verifier: openecraft_auth::cloudflare::Verifier) -> AppState {
         AppState { external: Some(Arc::new(verifier)), ..self }
     }
 

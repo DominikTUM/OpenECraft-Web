@@ -159,6 +159,9 @@ async fn main() {
             log::warn!("Cloudflare Access is set up but the server listens on {}: clients reaching it directly sign in with its own accounts only", args.bind);
         }
     }
+    if let Some(oidc) = &access.config.oidc {
+        log::info!("sign-in with OpenID Connect ({}, users as {}:…)", oidc.issuer(), oidc.id);
+    }
     for p in &args.trusted_proxies {
         log::info!("client addresses of requests from {p} are taken from CF-Connecting-IP / X-Forwarded-For");
     }
@@ -167,7 +170,7 @@ async fn main() {
     if openecraft_auth::server_config::secret_on_command_line(std::env::args(), "--token") {
         log::warn!("--token on the command line can be read by other users of this machine: use OPENECRAFT_TOKEN or the configuration file");
     }
-    if token.is_none() && store.accounts().is_empty() && access.config.directories.is_empty() && access.config.cloudflare_access.is_none() {
+    if token.is_none() && store.accounts().is_empty() && access.config.directories.is_empty() && !access.config.has_external_auth() {
         log::warn!("no access token, users or directories: the server is read-only");
     }
     let registration = args.registration.unwrap_or(access.config.registration);

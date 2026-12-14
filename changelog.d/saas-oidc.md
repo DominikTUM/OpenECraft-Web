@@ -1,0 +1,1 @@
+- **Sign-in with OpenID Connect:** the parts and project servers accept the access tokens of an OpenID Connect provider (Zitadel, Keycloak, Entra ID, …) as bearer tokens; the setting `oidc` of `access.json` names the issuer, the audience and the claim with the roles.

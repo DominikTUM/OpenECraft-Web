@@ -127,3 +127,17 @@ fn a_directory_cannot_take_the_id_of_the_access_application() {
     file.set_directories(vec![dir("corp")]).unwrap();
     assert!(AccessFile::<PartsRight>::open(&path, AccessConfig::default()).is_ok(), "the server still starts");
 }
+
+#[test]
+fn one_identity_provider_outside_the_server() {
+    let oidc = crate::oidc::OidcConfig { issuer: "https://auth.example.com".into(), audience: vec!["p".into()], ..Default::default() };
+    let mut config: AccessConfig<PartsRight> = AccessConfig { oidc: Some(oidc), ..AccessConfig::default() };
+    assert!(config.check().is_ok());
+    assert!(config.has_external_auth() && config.external_auth().is_some());
+    config.cloudflare_access = Some(CloudflareAccess { id: "cf".into(), team_domain: "team.cloudflareaccess.com".into(), audience: vec!["aud".into()], ..Default::default() });
+    assert!(config.check().unwrap_err().contains("cannot be set together"));
+    config.cloudflare_access = None;
+    config.directories = vec![crate::directory::Directory { id: "oidc".into(), url: "ldaps://dc1.corp.example".into(), bind_dn: "CN=svc,DC=corp,DC=example".into(), base_dn: "DC=corp,DC=example".into(), ..Default::default() }];
+    assert!(config.check().unwrap_err().contains("id of a directory"));
+    assert!(!AccessConfig::<PartsRight>::default().has_external_auth());
+}

@@ -85,6 +85,9 @@ async fn main() {
             log::warn!("Cloudflare Access is set up but the server listens on {}: clients reaching it directly sign in with its own accounts only", args.bind);
         }
     }
+    if let Some(oidc) = &access.config.oidc {
+        log::info!("sign-in with OpenID Connect ({}, users as {}:…)", oidc.issuer(), oidc.id);
+    }
     for d in &access.config.directories {
         log::info!("sign-in with directory {} ({})", d.id, d.url);
     }
@@ -95,7 +98,7 @@ async fn main() {
     if openecraft_auth::server_config::secret_on_command_line(std::env::args(), "--token") {
         log::warn!("--token on the command line can be read by other users of this machine: use OPENECRAFT_PROJECT_TOKEN or the configuration file");
     }
-    let external: Option<Arc<dyn ExternalAuth>> = access.config.cloudflare_access.clone().map(|c| Arc::new(openecraft_auth::cloudflare::Verifier::new(c)) as Arc<dyn ExternalAuth>);
+    let external: Option<Arc<dyn ExternalAuth>> = access.config.external_auth();
     if token.is_none() && users.accounts.is_empty() && access.config.directories.is_empty() && external.is_none() {
         log::warn!("no access token, user accounts or directories: everyone who reaches the server can change its projects");
     }

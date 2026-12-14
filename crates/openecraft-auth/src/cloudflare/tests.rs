@@ -3,6 +3,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 const KEY: &[u8] = include_bytes!("test-key.der");
 const AUD: &str = "8addb740819b4c45c81ee17d2c93abe980713b1d1d4616ed0efef08968873997";
